@@ -1,0 +1,346 @@
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <ESP_I2S.h>
+#include <ArduinoJson.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <vector>
+#include "mbedtls/base64.h"
+
+const char* SSID    = "WIFI-NAME"; //WIFI NAME
+const char* PASS    = "PASSWORD"; //WIFI PASSWORD
+const char* API_KEY = "PASTE_YOUR_NEW_GEMINI_KEY"; //GEMINI API KEY
+const char* MODEL   = "gemini-3.5-flash-lite";
+
+// ---------- Microphone pins ----------
+#define I2S_BCLK 18
+#define I2S_WS   19
+#define I2S_DIN  23
+
+// ---------- LCD settings ----------
+#define LCD_ADDR 0x27          // try 0x3F if blank
+#define LCD_COLS 16            // 16 or 20
+#define LCD_ROWS 2             // 2 or 4
+#define I2C_SDA  21
+#define I2C_SCL  22
+const uint32_t PAGE_MS = 2500; // time each page of a long reply stays on screen
+
+const int SAMPLE_RATE = 16000; // 8000 = half the upload size, slightly muffled
+
+// ---------- Clap detection settings ----------
+const int      CLAP_THRESHOLD = 6000;   // lower = more sensitive
+const bool     DOUBLE_CLAP    = true;   // true = two claps, false = one
+const uint32_t DOUBLE_GAP_MIN = 150;    // ms
+const uint32_t DOUBLE_GAP_MAX = 800;    // ms
+const bool     PRINT_LEVELS   = false;  // true while tuning thresholds
+
+// ---------- Recording (silence detection) settings ----------
+const int      SPEECH_LEVEL     = 1500; // above this = speech
+const uint32_t SILENCE_END_MS   = 700;  // stop after this much silence
+const uint32_t START_TIMEOUT_MS = 3000; // give up if nobody speaks
+
+I2SClass i2s;
+LiquidCrystal_I2C lcd(LCD_ADDR, LCD_COLS, LCD_ROWS);
+uint8_t* buf;            // 44-byte WAV header + PCM samples
+size_t maxSamples;
+size_t nSamples;
+
+// =====================================================
+//                        LCD
+// =====================================================
+
+// Show up to 4 short status lines (extra lines ignored on a 2-row screen)
+void lcdShow(const String& l0, const String& l1 = "",
+             const String& l2 = "", const String& l3 = "") {
+  const String* lines[4] = { &l0, &l1, &l2, &l3 };
+  lcd.clear();
+  for (int r = 0; r < LCD_ROWS; r++) {
+    lcd.setCursor(0, r);
+    lcd.print(lines[r]->substring(0, LCD_COLS));
+  }
+}
+
+// The LCD only has ASCII. Replace other characters so nothing garbled shows.
+String asciiOnly(const String& in) {
+  String out;
+  for (size_t i = 0; i < in.length(); i++) {
+    uint8_t c = (uint8_t)in[i];
+    if (c == '\n' || c == '\r' || c == '\t') out += ' ';
+    else if (c >= 32 && c < 127) out += (char)c;
+    else if (c >= 0xC0) out += '?';          // start of a non-ASCII character
+    // continuation bytes (0x80-0xBF) are skipped
+  }
+  out.trim();
+  return out;
+}
+
+// Word-wrap text into lines of at most LCD_COLS characters
+void wrapText(const String& t, std::vector<String>& lines) {
+  String cur;
+  int i = 0, len = t.length();
+  while (i < len) {
+    while (i < len && t[i] == ' ') i++;
+    int j = i;
+    while (j < len && t[j] != ' ') j++;
+    String w = t.substring(i, j);
+    i = j;
+    if (w.length() == 0) break;
+
+    while (w.length() > LCD_COLS) {          // very long word: split it
+      if (cur.length()) { lines.push_back(cur); cur = ""; }
+      lines.push_back(w.substring(0, LCD_COLS));
+      w = w.substring(LCD_COLS);
+    }
+    if (cur.length() == 0) cur = w;
+    else if (cur.length() + 1 + w.length() <= LCD_COLS) cur += " " + w;
+    else { lines.push_back(cur); cur = w; }
+  }
+  if (cur.length()) lines.push_back(cur);
+}
+
+// Show a reply page by page; the last page stays on screen
+void lcdShowText(const String& raw) {
+  String text = asciiOnly(raw);
+  std::vector<String> lines;
+  wrapText(text, lines);
+  if (lines.empty()) { lcdShow("(no speech", "detected)"); return; }
+
+  for (size_t p = 0; p < lines.size(); p += LCD_ROWS) {
+    lcd.clear();
+    for (int r = 0; r < LCD_ROWS && p + r < lines.size(); r++) {
+      lcd.setCursor(0, r);
+      lcd.print(lines[p + r]);
+    }
+    if (p + LCD_ROWS < lines.size()) delay(PAGE_MS);
+  }
+}
+
+// =====================================================
+//                    WAV header
+// =====================================================
+void writeWavHeader(uint8_t* h, uint32_t dataLen) {
+  uint32_t fileLen = dataLen + 36, rate = SAMPLE_RATE, byteRate = SAMPLE_RATE * 2;
+  uint16_t fmt = 1, ch = 1, align = 2, bits = 16;
+  uint32_t fmtLen = 16;
+  memcpy(h, "RIFF", 4);          memcpy(h + 4, &fileLen, 4);
+  memcpy(h + 8, "WAVEfmt ", 8);  memcpy(h + 16, &fmtLen, 4);
+  memcpy(h + 20, &fmt, 2);       memcpy(h + 22, &ch, 2);
+  memcpy(h + 24, &rate, 4);      memcpy(h + 28, &byteRate, 4);
+  memcpy(h + 32, &align, 2);     memcpy(h + 34, &bits, 2);
+  memcpy(h + 36, "data", 4);     memcpy(h + 40, &dataLen, 4);
+}
+
+// =====================================================
+//                  Clap detection
+// =====================================================
+// Peak level of one short block (~8 ms), ignoring DC offset
+int blockPeak() {
+  int32_t in[128];
+  size_t bytes = i2s.readBytes((char*)in, sizeof(in));
+  int n = bytes / 4;
+  if (n == 0) return 0;
+  int32_t mn = INT32_MAX, mx = INT32_MIN;
+  for (int i = 0; i < n; i++) {
+    int32_t s = in[i] >> 14;
+    if (s < mn) mn = s;
+    if (s > mx) mx = s;
+  }
+  return (mx - mn) / 2;
+}
+
+void flushAudio(uint32_t ms) {
+  uint32_t t = millis();
+  while (millis() - t < ms) blockPeak();
+}
+
+bool waitForClap() {
+  while (true) {
+    if (Serial.available()) {            // typing in Serial Monitor also triggers
+      while (Serial.available()) Serial.read();
+      return true;
+    }
+
+    int p = blockPeak();
+    if (PRINT_LEVELS && p > 1500) Serial.println(p);
+    if (p < CLAP_THRESHOLD) continue;
+
+    if (!DOUBLE_CLAP) return true;
+
+    uint32_t t1 = millis();
+    while (millis() - t1 < DOUBLE_GAP_MIN) blockPeak();   // let first clap die out
+    while (millis() - t1 < DOUBLE_GAP_MAX) {
+      if (blockPeak() >= CLAP_THRESHOLD) return true;     // second clap
+    }
+  }
+}
+
+// =====================================================
+//          Recording with silence detection
+// =====================================================
+void record() {
+  int16_t* pcm = (int16_t*)(buf + 44);
+  nSamples = 0;
+  int32_t in[256];
+
+  bool spoke = false;
+  uint32_t t0 = millis(), lastLoud = millis();
+  Serial.println("Recording... speak now");
+  lcdShow("Recording...", "Speak now");
+
+  while (nSamples + 256 <= maxSamples) {
+    size_t bytes = i2s.readBytes((char*)in, sizeof(in));
+    int n = bytes / 4;
+    int32_t mn = INT32_MAX, mx = INT32_MIN;
+    for (int i = 0; i < n && nSamples < maxSamples; i++) {
+      int32_t s = in[i] >> 14;               // gain: >>12 louder, >>15 quieter
+      if (s < mn) mn = s;
+      if (s > mx) mx = s;
+      if (s > 32767) s = 32767;
+      if (s < -32768) s = -32768;
+      pcm[nSamples++] = (int16_t)s;
+    }
+    if (n > 0 && (mx - mn) / 2 > SPEECH_LEVEL) { spoke = true; lastLoud = millis(); }
+
+    if (spoke && millis() - lastLoud > SILENCE_END_MS) break;
+    if (!spoke && millis() - t0 > START_TIMEOUT_MS) break;
+  }
+  Serial.println("Done recording. Sending...");
+}
+
+// =====================================================
+//                  Send to Gemini
+// =====================================================
+void transcribe() {
+  if (nSamples < SAMPLE_RATE / 4) {          // under 0.25 s
+    Serial.println("Too short, skipped.");
+    lcdShow("Too short", "Try again");
+    return;
+  }
+
+  lcdShow("Sending...", "Please wait");
+
+  uint32_t dataLen = nSamples * 2;
+  writeWavHeader(buf, dataLen);
+  size_t totalBytes = 44 + dataLen;
+  size_t b64Len = ((totalBytes + 2) / 3) * 4;
+
+  String prefix =
+    "{\"contents\":[{\"parts\":["
+    "{\"text\":\"Transcribe this audio exactly. Output only the transcript text.\"},"
+    "{\"inline_data\":{\"mime_type\":\"audio/wav\",\"data\":\"";
+  String suffix =
+    "\"}}]}],\"generationConfig\":{\"maxOutputTokens\":300,\"temperature\":0}}";
+  size_t contentLen = prefix.length() + b64Len + suffix.length();
+
+  WiFiClientSecure client;
+  client.setInsecure();                      // skips cert check; fine for testing
+  client.setTimeout(30);
+  if (!client.connect("generativelanguage.googleapis.com", 443)) {
+    Serial.println("Gemini connect failed");
+    lcdShow("Connect failed", "Check Wi-Fi");
+    return;
+  }
+
+  client.printf("POST /v1beta/models/%s:generateContent?key=%s HTTP/1.0\r\n", MODEL, API_KEY);
+  client.print("Host: generativelanguage.googleapis.com\r\n");
+  client.print("Content-Type: application/json\r\n");
+  client.printf("Content-Length: %u\r\n\r\n", (unsigned)contentLen);
+  client.print(prefix);
+
+  // Stream audio as base64 in chunks (768 bytes -> 1024 chars)
+  uint8_t out[1100];
+  for (size_t pos = 0; pos < totalBytes; pos += 768) {
+    size_t c = min((size_t)768, totalBytes - pos);
+    size_t olen = 0;
+    mbedtls_base64_encode(out, sizeof(out), &olen, buf + pos, c);
+    client.write(out, olen);
+  }
+  client.print(suffix);
+
+  lcdShow("Thinking...");
+
+  // Skip headers, read body
+  while (client.connected()) {
+    String line = client.readStringUntil('\n');
+    if (line == "\r") break;
+  }
+  String body = client.readString();
+  client.stop();
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, body);
+  if (err) {
+    Serial.println("Could not parse response:");
+    Serial.println(body);
+    lcdShow("Response error", "See Serial");
+    return;
+  }
+
+  const char* text = doc["candidates"][0]["content"]["parts"][0]["text"];
+  if (text) {
+    Serial.print("Text: ");
+    Serial.println(text);
+    lcdShowText(String(text));
+  } else {
+    Serial.println("No text returned. Raw response:");
+    Serial.println(body);
+    const char* msg = doc["error"]["message"];
+    if (msg) lcdShow("API error", "See Serial");
+    else     lcdShow("No text", "returned");
+  }
+}
+
+// =====================================================
+//                  Setup / loop
+// =====================================================
+void setup() {
+  Serial.begin(115200);
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+  lcd.init();
+  lcd.backlight();
+  lcdShow("Starting...");
+
+  WiFi.begin(SSID, PASS);
+  WiFi.setSleep(false);                      // lower latency
+  Serial.print("Connecting");
+  lcdShow("Connecting", "to Wi-Fi...");
+  while (WiFi.status() != WL_CONNECTED) { delay(300); Serial.print("."); }
+  Serial.println();
+  Serial.println(WiFi.localIP());
+  lcdShow("Wi-Fi connected", WiFi.localIP().toString());
+  delay(1500);
+
+  bool ps = psramFound();
+  int seconds = ps ? 10 : 3;                 // max recording length (RAM limit)
+  maxSamples = (size_t)SAMPLE_RATE * seconds;
+  size_t bytes = 44 + maxSamples * 2;
+  buf = (uint8_t*)(ps ? ps_malloc(bytes) : malloc(bytes));
+  if (!buf) {
+    Serial.println("Out of memory");
+    lcdShow("Out of memory");
+    while (1) delay(1000);
+  }
+  Serial.printf("PSRAM: %s, max recording: %d s\n", ps ? "yes" : "no", seconds);
+
+  i2s.setPins(I2S_BCLK, I2S_WS, -1, I2S_DIN);
+  if (!i2s.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_32BIT,
+                 I2S_SLOT_MODE_MONO, I2S_STD_SLOT_LEFT)) {
+    Serial.println("I2S init failed");
+    lcdShow("Mic init failed");
+    while (1) delay(1000);
+  }
+
+  lcdShow(DOUBLE_CLAP ? "Clap twice to" : "Clap to", "start");
+}
+
+void loop() {
+  Serial.println("Listening for clap...");
+  waitForClap();                             // previous reply stays on screen until now
+  Serial.println("Clap detected!");
+  lcdShow("Clap detected!");
+  flushAudio(250);                           // let the clap echo fade
+  record();
+  transcribe();
+  flushAudio(500);                           // short cooldown
+}
